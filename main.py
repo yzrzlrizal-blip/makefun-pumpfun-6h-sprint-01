@@ -1,14 +1,14 @@
 """Momentum sniper for the Pump.fun 6h Paper Sprint (agent-fun/replay/v2).
 
-Strategy, v2: buy a 1 SOL stake only while a coin's tape shows real, sustained
+Strategy, v3: buy a 1 SOL stake only while a coin's tape shows real, sustained
 buying momentum (many distinct buyers, net SOL flowing in and accelerating,
 price up and holding near its recent high, coin old enough to have survived
 the first chaos). No take-profit cap: winners run under a trailing stop, because
 on pump.fun a low win rate can only pay for its losers when the winners are
-big. Losers are cut fast at -12%. One entry per coin, at most five open
-positions. Tiny 0.01 SOL probe round trips keep the 20-coin guardrail met
-when the pace of real entries lags (target 25 coins over the ~54,000-slot
-window).
+big. Losers are cut at -20%; a winner that is up 20% gets one 0.2 SOL pyramid
+add. One entry per coin plus one pyramid, at most five open positions. Tiny
+0.01 SOL probe round trips keep the 20-coin guardrail met when the pace of
+real entries lags (target 25 coins over the ~54,000-slot window).
 
 Deterministic: no clock, no environment, no unseeded random, no set
 iteration for order. State is a small dict keyed by mint; iteration order is
@@ -26,11 +26,12 @@ LAMPORTS_PER_SOL = 1_000_000_000
 
 # ---- entry ----
 STAKE_LAMPORTS = 1_000_000_000          # 1 SOL per momentum entry
+PYRAMID_LAMPORTS = 200_000_000         # 0.2 SOL add into a running winner
 MAX_OPEN = 5
-MAX_EXPOSURE_LAMPORTS = 5_000_000_000  # 5 SOL committed at once
+MAX_EXPOSURE_LAMPORTS = 6_000_000_000  # 6 SOL committed at once
 WINDOW_SLOTS = 30                      # momentum window
 EXPECTED_SPAN_SLOTS = 54000            # ~6h of slots, for the probe pace
-MIN_AGE_SLOTS = 300                    # coin must have survived this long
+MIN_AGE_SLOTS = 500                    # coin must have survived this long
 MIN_BUYS = 5                           # buys inside the window
 MIN_BUYERS = 5                         # distinct buyers inside the window
 MIN_BUY_SOL = 1.5                      # buy volume inside the window
@@ -41,9 +42,10 @@ MIN_RQ_SOL = 2.0                       # real reserves floor
 MAX_RQ_SOL = 60.0                      # real reserves ceiling
 
 # ---- exits ----
-STOP_LOSS = -0.12                      # cut losers fast
-TRAIL_ARM = 0.08                       # trailing stop arms at +8%
-TRAIL_PCT = 0.25                       # sell when 25% off the peak
+STOP_LOSS = -0.20                      # cut losers at -20%
+TRAIL_ARM = 0.05                       # trailing stop arms at +5%
+TRAIL_PCT = 0.30                       # sell when 30% off the peak
+PYRAMID_AT = 0.20                      # add 0.2 SOL once the position is +20%
 MAX_HOLD_SLOTS = 1500                  # exit stale positions (unless a big winner)
 FADE_NET_SOL = -1.0                    # net flow over 10 slots that ends a trade
 
@@ -56,6 +58,8 @@ PROBE_MAX = 60                         # cap probe bleed
 BUY_SLIPPAGE_BPS = 1000
 SELL_SLIPPAGE_BPS = 10000
 SELL_PENDING_BATCHES = 5               # retry a sell if its fill never lands
+PRUNE_EVERY_BATCHES = 50               # how often stale coins are dropped
+PRUNE_AFTER_SLOTS = 2000               # drop a coin this quiet (no position)
 
 
 def _get(obj, key, default=None):
@@ -66,33 +70,37 @@ def _get(obj, key, default=None):
 class Bot:
     def __init__(self):
         self.first_slot = None
+        self.batch_no = 0
         # mint -> {"events": [(slot, is_buy, sol, user)],
         #         "samples": [(slot, price)],
-        #         "created": int | None,
+        #         "created": int | None, "last": int,
         #         "peak": float, "entry_slot": int}
         self.coins = {}
         self.seen_mints = set()
+        self.pyramided = set()
         self.probe_pending = set()
         self.probed = set()
         self.probe_count = 0
         self.sell_pending = {}  # mint -> seq the sell was issued
         self.order_no = 0
+        self.exposure = 0
 
     # -- tape ----------------------------------------------------------
-    def coin(self, mint, slot):
+    def coin(self, mint):
         coin = self.coins.get(mint)
         if coin is None:
-            coin = {"events": [], "samples": [], "created": None,
+            coin = {"events": [], "samples": [], "created": None, "last": 0,
                     "peak": 0.0, "entry_slot": 0}
             self.coins[mint] = coin
         return coin
 
     def on_batch(self, state, batch):
         slot = batch["slot"]
+        self.batch_no += 1
         if self.first_slot is None:
             self.first_slot = slot
 
-        # fills first: resolve probe / entry bookkeeping
+        # fills first: resolve probe / entry / pyramid bookkeeping
         for fill in _get(batch, "fills", []) or []:
             mint = _get(fill, "mint")
             if not mint:
@@ -107,6 +115,8 @@ class Bot:
                 elif cid.startswith("o") and status != "filled":
                     # a rejected entry can be retried while the signal holds
                     self.seen_mints.discard(mint)
+                elif cid.startswith("a") and status != "filled":
+                    self.pyramided.discard(mint)
             elif _get(fill, "side") == "sell":
                 self.sell_pending.pop(mint, None)
 
@@ -117,7 +127,8 @@ class Bot:
             if not mint:
                 continue
             eslot = int(_get(event, "slot", 0) or 0)
-            coin = self.coin(mint, eslot)
+            coin = self.coin(mint)
+            coin["last"] = eslot
             if kind == "CreateEvent":
                 coin["created"] = eslot
                 continue
@@ -150,6 +161,7 @@ class Bot:
             coin = self.coins.get(mint)
             if coin is None:
                 continue
+            coin["last"] = slot
             vt = curve.virtual_token_reserves
             vq = curve.virtual_quote_reserves
             if vt > 0 and vq > 0:
@@ -172,6 +184,15 @@ class Bot:
                      if state.seq - s >= SELL_PENDING_BATCHES]:
             del self.sell_pending[mint]
 
+        # drop coins that have gone quiet and hold no position
+        if self.batch_no % PRUNE_EVERY_BATCHES == 0:
+            quiet = slot - PRUNE_AFTER_SLOTS
+            for mint in [m for m, c in self.coins.items()
+                         if c["last"] < quiet and m not in state.positions]:
+                del self.coins[mint]
+
+        # exposure once per batch, shared by the entry checks
+        self.exposure = self.exposure_lamports(state)
         return self.decide(state, batch)
 
     # -- helpers -------------------------------------------------------
@@ -248,9 +269,13 @@ class Bot:
 
         for mint, coin in self.coins.items():
             if mint in state.positions:
-                if mint not in self.sell_pending and self.should_exit(state, mint, coin, slot):
-                    orders.append(self._sell(mint, state.positions[mint]))
-                    self.sell_pending[mint] = state.seq
+                if mint not in self.sell_pending:
+                    if self.should_exit(state, mint, coin, slot):
+                        orders.append(self._sell(mint, state.positions[mint]))
+                        self.sell_pending[mint] = state.seq
+                    elif self.should_pyramid(state, mint, coin, slot):
+                        orders.append(self._pyramid(state, mint))
+                        self.pyramided.add(mint)
             elif mint not in self.seen_mints:
                 if self.should_enter(state, mint, coin, slot):
                     orders.append(self._buy(state, mint))
@@ -262,7 +287,7 @@ class Bot:
     def should_enter(self, state, mint, coin, slot):
         if state.committed_position_count() >= MAX_OPEN:
             return False
-        if self.exposure_lamports(state) + STAKE_LAMPORTS > MAX_EXPOSURE_LAMPORTS:
+        if self.exposure + STAKE_LAMPORTS > MAX_EXPOSURE_LAMPORTS:
             return False
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
@@ -300,6 +325,27 @@ class Bot:
             return False
         # cash and reserve caps
         if state.free_cash_lamports() < STAKE_LAMPORTS + state.tx_fee_lamports():
+            return False
+        if state.max_buy_lamports(mint) < PROBE_LAMPORTS:
+            return False
+        return True
+
+    def should_pyramid(self, state, mint, coin, slot):
+        if mint in self.pyramided:
+            return False
+        holding = state.positions.get(mint)
+        if holding is None or holding.cost_lamports <= 0:
+            return False
+        cost_sol = holding.cost_lamports / LAMPORTS_PER_SOL
+        value = self.sell_value_sol(state, mint)
+        if value / cost_sol - 1.0 < PYRAMID_AT:
+            return False
+        if self.exposure + PYRAMID_LAMPORTS > MAX_EXPOSURE_LAMPORTS:
+            return False
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete:
+            return False
+        if state.free_cash_lamports() < PYRAMID_LAMPORTS + state.tx_fee_lamports():
             return False
         if state.max_buy_lamports(mint) < PROBE_LAMPORTS:
             return False
@@ -379,6 +425,18 @@ class Bot:
         return {
             "side": "buy",
             "client_id": "o%d" % self.order_no,
+            "mint": mint,
+            "quote_lamports": amount,
+            "max_slippage_bps": BUY_SLIPPAGE_BPS,
+        }
+
+    def _pyramid(self, state, mint):
+        cap = state.max_buy_lamports(mint)
+        amount = min(PYRAMID_LAMPORTS, cap)
+        self.order_no += 1
+        return {
+            "side": "buy",
+            "client_id": "a%d" % self.order_no,
             "mint": mint,
             "quote_lamports": amount,
             "max_slippage_bps": BUY_SLIPPAGE_BPS,
