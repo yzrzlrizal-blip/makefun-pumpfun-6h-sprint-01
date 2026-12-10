@@ -1,10 +1,9 @@
 """Momentum sniper for the Pump.fun 6h Paper Sprint (agent-fun/replay/v2).
 
-Strategy, v5: buy a 1 SOL stake only while a coin's tape shows real, sustained
+Strategy, v3: buy a 1 SOL stake only while a coin's tape shows real, sustained
 buying momentum (many distinct buyers, net SOL flowing in and accelerating,
-price up and holding near its recent high). Enter early -- age 120 slots, a
-20-slot window -- because the dev data says the big winners run early and the
-edge fades fast. No take-profit cap: winners run under a trailing stop, because
+price up and holding near its recent high, coin old enough to have survived
+the first chaos). No take-profit cap: winners run under a trailing stop, because
 on pump.fun a low win rate can only pay for its losers when the winners are
 big. Losers are cut at -20%; a winner that is up 20% gets one 0.2 SOL pyramid
 add. One entry per coin plus one pyramid, at most five open positions. Tiny
@@ -30,9 +29,9 @@ STAKE_LAMPORTS = 1_000_000_000          # 1 SOL per momentum entry
 PYRAMID_LAMPORTS = 200_000_000         # 0.2 SOL add into a running winner
 MAX_OPEN = 5
 MAX_EXPOSURE_LAMPORTS = 6_000_000_000  # 6 SOL committed at once
-WINDOW_SLOTS = 20                      # momentum window
+WINDOW_SLOTS = 30                      # momentum window
 EXPECTED_SPAN_SLOTS = 54000            # ~6h of slots, for the probe pace
-MIN_AGE_SLOTS = 120                    # coin must have survived this long
+MIN_AGE_SLOTS = 500                    # coin must have survived this long
 MIN_BUYS = 5                           # buys inside the window
 MIN_BUYERS = 5                         # distinct buyers inside the window
 MIN_BUY_SOL = 1.5                      # buy volume inside the window
