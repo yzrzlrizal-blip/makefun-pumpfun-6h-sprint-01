@@ -1,14 +1,14 @@
 """Momentum sniper for the Pump.fun 6h Paper Sprint (agent-fun/replay/v2).
 
-Strategy, v3: buy a 1 SOL stake only while a coin's tape shows real, sustained
+Strategy, v4: buy a 1 SOL stake only while a coin's tape shows real, sustained
 buying momentum (many distinct buyers, net SOL flowing in and accelerating,
 price up and holding near its recent high, coin old enough to have survived
-the first chaos). No take-profit cap: winners run under a trailing stop, because
-on pump.fun a low win rate can only pay for its losers when the winners are
-big. Losers are cut at -20%; a winner that is up 20% gets one 0.2 SOL pyramid
-add. One entry per coin plus one pyramid, at most five open positions. Tiny
-0.01 SOL probe round trips keep the 20-coin guardrail met when the pace of
-real entries lags (target 25 coins over the ~54,000-slot window).
+the first chaos). The dev data says the edge is short-lived -- prices pop a
+little over the next ~300 slots and then fade -- so exits are fast and simple:
+take profit at +15%, cut losers at -12%, never hold past 300 slots. One entry
+per coin, at most five open positions. Tiny 0.01 SOL probe round trips keep
+the 20-coin guardrail met when the pace of real entries lags (target 25 coins
+over the ~54,000-slot window).
 
 Deterministic: no clock, no environment, no unseeded random, no set
 iteration for order. State is a small dict keyed by mint; iteration order is
@@ -26,7 +26,6 @@ LAMPORTS_PER_SOL = 1_000_000_000
 
 # ---- entry ----
 STAKE_LAMPORTS = 1_000_000_000          # 1 SOL per momentum entry
-PYRAMID_LAMPORTS = 200_000_000         # 0.2 SOL add into a running winner
 MAX_OPEN = 5
 MAX_EXPOSURE_LAMPORTS = 6_000_000_000  # 6 SOL committed at once
 WINDOW_SLOTS = 30                      # momentum window
@@ -42,12 +41,13 @@ MIN_RQ_SOL = 2.0                       # real reserves floor
 MAX_RQ_SOL = 60.0                      # real reserves ceiling
 
 # ---- exits ----
-STOP_LOSS = -0.20                      # cut losers at -20%
-TRAIL_ARM = 0.05                       # trailing stop arms at +5%
-TRAIL_PCT = 0.30                       # sell when 30% off the peak
-PYRAMID_AT = 0.20                      # add 0.2 SOL once the position is +20%
-MAX_HOLD_SLOTS = 1500                  # exit stale positions (unless a big winner)
-FADE_NET_SOL = -1.0                    # net flow over 10 slots that ends a trade
+# The dev data says the momentum edge is short-lived: prices pop a little
+# over the next ~300 slots and then fade. So take the pop fast (+15%), cut
+# losers at -12%, and never hold past 300 slots. No trailing stop, no fade
+# exit, no pyramid: they all gave the gains back in simulation.
+STOP_LOSS = -0.12                      # cut losers at -12%
+TAKE_PROFIT = 0.15                     # take the pop at +15%
+MAX_HOLD_SLOTS = 300                   # exit after 300 slots whatever happens
 
 # ---- probes (guardrail) ----
 PROBE_LAMPORTS = 10_000_000            # 0.01 SOL
@@ -77,7 +77,6 @@ class Bot:
         #         "peak": float, "entry_slot": int}
         self.coins = {}
         self.seen_mints = set()
-        self.pyramided = set()
         self.probe_pending = set()
         self.probed = set()
         self.probe_count = 0
@@ -115,8 +114,6 @@ class Bot:
                 elif cid.startswith("o") and status != "filled":
                     # a rejected entry can be retried while the signal holds
                     self.seen_mints.discard(mint)
-                elif cid.startswith("a") and status != "filled":
-                    self.pyramided.discard(mint)
             elif _get(fill, "side") == "sell":
                 self.sell_pending.pop(mint, None)
 
@@ -273,9 +270,6 @@ class Bot:
                     if self.should_exit(state, mint, coin, slot):
                         orders.append(self._sell(mint, state.positions[mint]))
                         self.sell_pending[mint] = state.seq
-                    elif self.should_pyramid(state, mint, coin, slot):
-                        orders.append(self._pyramid(state, mint))
-                        self.pyramided.add(mint)
             elif mint not in self.seen_mints:
                 if self.should_enter(state, mint, coin, slot):
                     orders.append(self._buy(state, mint))
@@ -330,27 +324,6 @@ class Bot:
             return False
         return True
 
-    def should_pyramid(self, state, mint, coin, slot):
-        if mint in self.pyramided:
-            return False
-        holding = state.positions.get(mint)
-        if holding is None or holding.cost_lamports <= 0:
-            return False
-        cost_sol = holding.cost_lamports / LAMPORTS_PER_SOL
-        value = self.sell_value_sol(state, mint)
-        if value / cost_sol - 1.0 < PYRAMID_AT:
-            return False
-        if self.exposure + PYRAMID_LAMPORTS > MAX_EXPOSURE_LAMPORTS:
-            return False
-        curve = state.curves.get(mint)
-        if curve is None or curve.complete:
-            return False
-        if state.free_cash_lamports() < PYRAMID_LAMPORTS + state.tx_fee_lamports():
-            return False
-        if state.max_buy_lamports(mint) < PROBE_LAMPORTS:
-            return False
-        return True
-
     def should_exit(self, state, mint, coin, slot):
         holding = state.positions.get(mint)
         if holding is None or holding.cost_lamports <= 0:
@@ -360,19 +333,10 @@ class Bot:
         ret = value / cost_sol - 1.0
         if ret <= STOP_LOSS:
             return True
-        price = self.price(state, mint)
-        if ret >= TRAIL_ARM and price <= coin["peak"] * (1 - TRAIL_PCT):
+        if ret >= TAKE_PROFIT:
             return True
-        if slot - coin["entry_slot"] >= MAX_HOLD_SLOTS and ret < 0.05:
+        if slot - coin["entry_slot"] >= MAX_HOLD_SLOTS:
             return True
-        # fading flow: net selling over the last 10 slots
-        _, buy_sol, sell_sol, _ = self.window_stats(coin, slot, 10)
-        if buy_sol - sell_sol < FADE_NET_SOL:
-            return True
-        # a single large sell in the recent tape
-        for (eslot, is_buy, sol, user) in coin["events"]:
-            if not is_buy and sol >= 0.5 and eslot > slot - 10:
-                return True
         return False
 
     def maybe_probe(self, state, batch, orders):
@@ -425,18 +389,6 @@ class Bot:
         return {
             "side": "buy",
             "client_id": "o%d" % self.order_no,
-            "mint": mint,
-            "quote_lamports": amount,
-            "max_slippage_bps": BUY_SLIPPAGE_BPS,
-        }
-
-    def _pyramid(self, state, mint):
-        cap = state.max_buy_lamports(mint)
-        amount = min(PYRAMID_LAMPORTS, cap)
-        self.order_no += 1
-        return {
-            "side": "buy",
-            "client_id": "a%d" % self.order_no,
             "mint": mint,
             "quote_lamports": amount,
             "max_slippage_bps": BUY_SLIPPAGE_BPS,
